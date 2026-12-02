@@ -143,3 +143,9 @@ th { font-weight: 600; font-size: 12px; }
 tr.tot td { font-weight: 800; border-top: 2px solid var(--gold); }
 #toast { position: fixed; left: 50%; bottom: 30%; transform: translateX(-50%) translateY(20px); background: #111; color: #fff; padding: 10px 16px; border-radius: 10px; opacity: 0; transition: .2s; pointer-events: none; z-index: 20; max-width: 90vw; text-align: center; }
 #toast.show { opacity: .95; transform: translateX(-50%); }
+.tlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.tbtn { width: 100%; display: flex; align-items: center; gap: 10px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.15); color: var(--ink); border-radius: 12px; padding: 10px 12px; text-align: left; }
+.tbtn:active { background: rgba(232,180,74,.2); }
+.tinfo { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.tinfo small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tgo { color: var(--gold); font-weight: 700; font-size: 14px; }

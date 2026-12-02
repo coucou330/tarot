@@ -1,4 +1,4 @@
-/* Tarot entre potes — interface + réseau pair-à-pair (PeerJS).
+/* Tarot entre potes — interface + réseau (relais MQTT public, aucun serveur à nous).
    Le téléphone de l'hôte fait tourner la partie ; les autres s'y connectent avec le code. */
 (function () {
   const T = window.Tarot;
@@ -20,7 +20,7 @@
     code: null,
     peer: null,
     conn: null, // guest -> host
-    conns: {}, // host : pid -> conn
+    lastSeen: {}, timer: null, netDown: false,
     host: null, // host : { code, lobby:[profiles], game }
     view: null,
     selected: [],
@@ -46,21 +46,80 @@
     return `<div class="card ${red ? 'red' : 'black'} ${cls}" data-card="${c}" ${extra}><span class="r">${RANK_TXT[r] || r}</span><span class="s">${SUIT_SYM[s]}</span></div>`;
   }
 
-  // ---------- Réseau ----------
-  function newPeer(id) {
-    const opts = { debug: location.search.includes('debug') ? 2 : 0 };
-    return id ? new Peer(id, opts) : new Peer(opts);
-  }
+  // ---------- Réseau : relais MQTT public (doublé sur 2 serveurs pour la fiabilité) ----------
+  const BROKERS = (new URLSearchParams(location.search).get('broker') || 'wss://broker.emqx.io:8084/mqtt,wss://broker.hivemq.com:8884/mqtt').split(',');
+  const B = 'tarotpotes/v2/';
+  const Net = {
+    clients: [], subs: new Set(), handlers: [], seen: new Set(), seenQ: [],
+    start() {
+      this.clients = BROKERS.map(url => {
+        const c = mqtt.connect(url, { clientId: 'tp_' + uid(), keepalive: 20, reconnectPeriod: 2000, connectTimeout: 8000, clean: true });
+        c.on('connect', () => {
+          if (this.subs.size) c.subscribe([...this.subs]);
+          this.onStatus();
+          if (this.connCb) this.connCb();
+        });
+        c.on('close', () => this.onStatus());
+        c.on('error', () => {});
+        c.on('message', (topic, buf) => {
+          let m;
+          try { m = buf.length ? JSON.parse(buf.toString()) : null; } catch (e) { return; }
+          if (m && m.mid) {
+            if (this.seen.has(m.mid)) return;
+            this.seen.add(m.mid); this.seenQ.push(m.mid);
+            if (this.seenQ.length > 500) this.seen.delete(this.seenQ.shift());
+          }
+          this.handlers.forEach(h => h(topic, m));
+        });
+        return c;
+      });
+    },
+    connected() { return this.clients.some(c => c.connected); },
+    onStatus() {
+      const was = this._ok;
+      this._ok = this.connected();
+      if (was !== this._ok) {
+        S.netDown = !this._ok;
+        updateStatus();
+      }
+    },
+    sub(t) { this.subs.add(t); this.clients.forEach(c => c.connected && c.subscribe(t)); },
+    unsub(t) { this.subs.delete(t); this.clients.forEach(c => c.connected && c.unsubscribe(t)); },
+    pub(t, obj, retain) {
+      const payload = obj === null ? '' : JSON.stringify(Object.assign({ mid: uid() }, obj));
+      this.clients.forEach(c => { if (c.connected) c.publish(t, payload, { qos: 0, retain: !!retain }); });
+    },
+    on(h) { this.handlers.push(h); },
+  };
+
   function genCode() {
     const L = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
     return Array.from({ length: 4 }, () => L[Math.floor(Math.random() * L.length)]).join('');
   }
 
+  // Tables ouvertes (annonces retenues sur le relais)
+  const tables = {};
+  Net.on((topic, m) => {
+    if (!topic.startsWith(B + 'tables/')) return;
+    const code = topic.slice((B + 'tables/').length);
+    if (!m) delete tables[code]; else tables[code] = m;
+    if (S.screen === 'home') renderHome();
+  });
+
+  function announceTable() {
+    const H = S.host;
+    if (!H) return;
+    const players = H.game ? H.game.players : H.lobby;
+    Net.pub(B + 'tables/' + H.code, {
+      code: H.code, host: S.profile.name, avatar: S.profile.avatar, started: !!H.game,
+      players: players.map(p => p.name), ids: players.map(p => p.id), ts: Date.now(),
+    }, true);
+  }
+
   // ===== HÔTE =====
   function hostCreate() {
     leaveCurrent(true);
-    const code = genCode();
-    S.host = { code, lobby: [S.profile], game: null };
+    S.host = { code: genCode(), lobby: [S.profile], game: null };
     LS.set('host', S.host);
     hostStart();
   }
@@ -72,99 +131,81 @@
   function hostStart() {
     S.role = 'host';
     S.code = S.host.code;
-    S.screen = 'connecting';
-    S.status = 'Ouverture de la table…';
-    render();
-    const open = () => {
-      if (S.role !== 'host') return;
-      const peer = newPeer(PREFIX + S.code);
-      S.peer = peer;
-      peer.on('open', () => { S.status = ''; hostBroadcast(); });
-      peer.on('connection', conn => {
-        conn.on('data', msg => hostOnMsg(conn, msg));
-        conn.on('close', () => { if (conn.pid && S.conns[conn.pid] === conn) { delete S.conns[conn.pid]; hostBroadcast(); } });
-        conn.on('error', () => {});
-      });
-      peer.on('disconnected', () => { if (!peer.destroyed) setTimeout(() => { try { peer.reconnect(); } catch (e) {} }, 1000); });
-      peer.on('error', err => {
-        if (err.type === 'unavailable-id') {
-          // la table précédente n'est pas encore libérée côté serveur : on réessaie
-          S.status = 'Reprise de la table… (quelques secondes)';
-          render();
-          peer.destroy();
-          S.retry = setTimeout(open, 3000);
-        } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-          S.status = 'Connexion perdue, nouvel essai…';
-          render();
-          peer.destroy();
-          S.retry = setTimeout(open, 3000);
-        }
-      });
-    };
-    open();
+    S.lastSeen = {};
+    Net.sub(B + S.code + '/h');
+    announceTable();
+    hostBroadcast();
+    clearInterval(S.timer);
+    S.timer = setInterval(() => { announceTable(); hostBroadcast(); }, 8000);
   }
-  function hostOnMsg(conn, msg) {
+  function isOnline(pid) {
+    return pid === S.profile.id || (S.lastSeen && Date.now() - (S.lastSeen[pid] || 0) < 25000);
+  }
+  function hostOnMsg(msg) {
     const H = S.host;
-    if (!msg || !H) return;
+    if (!msg || !H || !msg.from) return;
+    const pid = msg.from;
+    const wasOnline = isOnline(pid);
+    S.lastSeen[pid] = Date.now();
     if (msg.type === 'hello') {
       const prof = msg.profile;
-      conn.pid = prof.id;
       if (H.game) {
-        const idx = H.game.players.findIndex(p => p.id === prof.id);
-        if (idx < 0) { conn.send({ type: 'error', msg: 'La partie a déjà commencé sans toi.' }); return; }
+        const idx = H.game.players.findIndex(p => p.id === pid);
+        if (idx < 0) return sendTo(pid, { type: 'error', msg: 'La partie a déjà commencé sans toi.' });
         H.game.players[idx].name = prof.name; H.game.players[idx].avatar = prof.avatar;
+        if (!wasOnline) notify(`${prof.name} est de retour`);
       } else {
-        const i = H.lobby.findIndex(p => p.id === prof.id);
+        const i = H.lobby.findIndex(p => p.id === pid);
         if (i >= 0) H.lobby[i] = prof;
-        else if (H.lobby.length >= 5) { conn.send({ type: 'error', msg: 'Table pleine (5 joueurs max).' }); return; }
-        else H.lobby.push(prof);
+        else if (H.lobby.length >= 5) return sendTo(pid, { type: 'error', msg: 'Table pleine (5 joueurs max).' });
+        else { H.lobby.push(prof); notify(`${prof.avatar} ${prof.name} a rejoint la table !`); }
       }
-      if (S.conns[prof.id] && S.conns[prof.id] !== conn) { try { S.conns[prof.id].close(); } catch (e) {} }
-      S.conns[prof.id] = conn;
+      announceTable();
       hostBroadcast();
+    } else if (msg.type === 'ping') {
+      if (!wasOnline) hostBroadcast();
     } else if (msg.type === 'action') {
-      hostAction(conn.pid, msg.action, conn);
+      hostAction(pid, msg.action);
     } else if (msg.type === 'leave') {
-      if (!H.game) { H.lobby = H.lobby.filter(p => p.id !== conn.pid); }
-      delete S.conns[conn.pid];
+      delete S.lastSeen[pid];
+      if (!H.game) { H.lobby = H.lobby.filter(p => p.id !== pid); announceTable(); }
       hostBroadcast();
     }
   }
-  function hostAction(pid, action, conn) {
+  function sendTo(pid, msg) { Net.pub(B + S.code + '/p/' + pid, msg); }
+  function hostAction(pid, action) {
     const H = S.host;
+    const fail = m => (pid === S.profile.id ? toast(m) : sendTo(pid, { type: 'error', msg: m }));
     try {
       if (action.type === 'start') {
         if (pid !== S.profile.id) return;
         if (H.lobby.length < 3) throw new Error('Il faut au moins 3 joueurs');
         H.game = T.newGame(H.lobby.map(p => ({ id: p.id, name: p.name, avatar: p.avatar })));
         T.startGame(H.game);
+        announceTable();
       } else if (action.type === 'kick') {
         if (pid !== S.profile.id || H.game) return;
         H.lobby = H.lobby.filter(p => p.id !== action.id);
-        if (S.conns[action.id]) { S.conns[action.id].send({ type: 'kicked' }); }
+        sendTo(action.id, { type: 'kicked' });
+        announceTable();
       } else if (action.type === 'shuffleSeats') {
         if (pid !== S.profile.id || H.game) return;
-        const me = H.lobby[0];
         const rest = H.lobby.slice(1).sort(() => Math.random() - 0.5);
-        H.lobby = [me, ...rest];
+        H.lobby = [H.lobby[0], ...rest];
       } else {
         if (!H.game) return;
         const idx = H.game.players.findIndex(p => p.id === pid);
         if (idx < 0) return;
         T.applyAction(H.game, idx, action);
       }
-    } catch (e) {
-      if (conn) conn.send({ type: 'error', msg: e.message });
-      else toast(e.message);
-      return;
-    }
+    } catch (e) { return fail(e.message); }
     hostBroadcast();
   }
   function lobbyView(meId) {
     const H = S.host;
     return {
       phase: 'lobby', code: H.code,
-      players: H.lobby.map(p => ({ id: p.id, name: p.name, avatar: p.avatar, online: p.id === S.profile.id || !!S.conns[p.id] })),
+      players: H.lobby.map(p => ({ id: p.id, name: p.name, avatar: p.avatar, online: isOnline(p.id) })),
       isHost: meId === S.profile.id,
     };
   }
@@ -172,86 +213,91 @@
     const H = S.host;
     if (!H) return;
     LS.set('host', H);
-    if (H.game) {
-      H.game.players.forEach((p, i) => {
-        const v = T.viewFor(H.game, i);
+    const list = H.game ? H.game.players : H.lobby;
+    list.forEach((p, i) => {
+      let v;
+      if (H.game) {
+        v = T.viewFor(H.game, i);
         v.code = H.code;
-        v.online = H.game.players.map(q => q.id === S.profile.id || !!S.conns[q.id]);
+        v.online = H.game.players.map(q => isOnline(q.id));
         v.isHost = p.id === S.profile.id;
-        if (p.id === S.profile.id) setView(v);
-        else if (S.conns[p.id] && S.conns[p.id].open) S.conns[p.id].send({ type: 'state', view: v });
-      });
-    } else {
-      H.lobby.forEach(p => {
-        const v = lobbyView(p.id);
-        if (p.id === S.profile.id) setView(v);
-        else if (S.conns[p.id] && S.conns[p.id].open) S.conns[p.id].send({ type: 'state', view: v });
-      });
-    }
+      } else v = lobbyView(p.id);
+      if (p.id === S.profile.id) setView(v);
+      else sendTo(p.id, { type: 'state', view: v });
+    });
   }
 
   // ===== INVITÉ =====
   function guestJoin(code) {
     code = (code || '').toUpperCase().replace(/[^A-Z]/g, '');
-    if (code.length !== 4) return toast('Le code fait 4 lettres');
-    if (S.host && S.host.code === code) return hostResume();
+    if (code.length !== 4) return toast('Table introuvable');
+    if (S.host && S.host.code === code) return;
+    if (LS.get('host') && LS.get('host').code === code) return hostResume();
     leaveCurrent(true);
     S.role = 'guest';
     S.code = code;
+    S.lastHost = Date.now();
     LS.set('guest', { code });
     S.screen = 'connecting';
-    S.status = `Connexion à la table ${code}…`;
+    S.status = 'Connexion à la table…';
     render();
-    guestConnect();
-  }
-  function guestConnect() {
-    if (S.role !== 'guest') return;
-    clearTimeout(S.retry);
-    const retry = (why) => {
+    Net.sub(B + code + '/p/' + S.profile.id);
+    guestHello();
+    clearInterval(S.timer);
+    S.timer = setInterval(() => {
       if (S.role !== 'guest') return;
-      S.status = why || 'Connexion perdue, reconnexion…';
-      if (!S.view) render(); else renderStatus();
-      clearTimeout(S.retry);
-      S.retry = setTimeout(guestConnect, 2500);
-    };
-    const go = () => {
-      const conn = S.peer.connect(PREFIX + S.code, { reliable: true });
-      S.conn = conn;
-      const t = setTimeout(() => { if (!conn.open) { try { conn.close(); } catch (e) {} retry("L'hôte ne répond pas, nouvel essai…"); } }, 8000);
-      conn.on('open', () => { clearTimeout(t); S.status = ''; conn.send({ type: 'hello', profile: S.profile }); renderStatus(); });
-      conn.on('data', msg => {
-        if (msg.type === 'state') setView(msg.view);
-        else if (msg.type === 'error') { toast(msg.msg); if (!S.view) { leaveCurrent(); } }
-        else if (msg.type === 'kicked') { toast("L'hôte t'a retiré de la table."); leaveCurrent(); }
-      });
-      conn.on('close', () => { clearTimeout(t); if (S.conn === conn) retry(); });
-      conn.on('error', () => {});
-    };
-    if (S.peer && !S.peer.destroyed && S.peer.open) return go();
-    if (S.peer) try { S.peer.destroy(); } catch (e) {}
-    S.peer = newPeer();
-    S.peer.on('open', go);
-    S.peer.on('error', err => {
-      if (err.type === 'peer-unavailable') retry(`Table ${S.code} introuvable — l'hôte a-t-il l'appli ouverte ? Nouvel essai…`);
-      else retry();
-    });
-    S.peer.on('disconnected', () => { try { S.peer.reconnect(); } catch (e) {} });
+      Net.pub(B + S.code + '/h', { type: S.view ? 'ping' : 'hello', from: S.profile.id, profile: S.profile });
+      const silent = Date.now() - S.lastHost > 25000;
+      const st = silent ? "L'hôte ne répond pas (son téléphone est peut-être en veille)…" : '';
+      if (st !== S.status) { S.status = st; updateStatus(); }
+    }, 5000);
+  }
+  function guestHello() {
+    if (S.role === 'guest') Net.pub(B + S.code + '/h', { type: 'hello', from: S.profile.id, profile: S.profile });
+  }
+  function guestOnMsg(msg) {
+    if (!msg) return;
+    S.lastHost = Date.now();
+    if (S.status) { S.status = ''; updateStatus(); }
+    if (msg.type === 'state') setView(msg.view);
+    else if (msg.type === 'error') { toast(msg.msg); if (!S.view) leaveCurrent(); }
+    else if (msg.type === 'kicked') { toast("L'hôte t'a retiré de la table."); leaveCurrent(); }
   }
 
+  Net.on((topic, m) => {
+    if (S.role === 'host' && topic === B + S.code + '/h') hostOnMsg(m);
+    else if (S.role === 'guest' && topic === B + S.code + '/p/' + S.profile.id) guestOnMsg(m);
+  });
+  Net.connCb = () => {
+    // (re)connexion au relais : on se ré-annonce
+    if (S.role === 'host') { announceTable(); hostBroadcast(); }
+    if (S.role === 'guest') guestHello();
+  };
+
   function send(action) {
-    if (S.role === 'host') hostAction(S.profile.id, action, null);
-    else if (S.conn && S.conn.open) S.conn.send({ type: 'action', action });
-    else toast('Pas connecté à la table…');
+    if (S.role === 'host') hostAction(S.profile.id, action);
+    else if (S.role === 'guest') Net.pub(B + S.code + '/h', { type: 'action', from: S.profile.id, action });
   }
 
   function leaveCurrent(silent) {
-    clearTimeout(S.retry);
-    if (S.role === 'guest' && S.conn && S.conn.open) try { S.conn.send({ type: 'leave' }); } catch (e) {}
-    if (S.peer) try { S.peer.destroy(); } catch (e) {}
-    if (S.role === 'host') LS.del('host');
+    clearInterval(S.timer);
+    if (S.role === 'guest') {
+      Net.pub(B + S.code + '/h', { type: 'leave', from: S.profile.id });
+      Net.unsub(B + S.code + '/p/' + S.profile.id);
+    }
+    if (S.role === 'host') {
+      Net.pub(B + 'tables/' + S.code, null, true); // retire l'annonce
+      Net.unsub(B + S.code + '/h');
+      LS.del('host');
+    }
     LS.del('guest');
-    Object.assign(S, { role: null, code: null, peer: null, conn: null, conns: {}, host: null, view: null, selected: [], screen: 'home', status: '' });
+    Object.assign(S, { role: null, code: null, host: null, view: null, selected: [], screen: 'home', status: '' });
     if (!silent) render();
+  }
+
+  function notify(msg) {
+    toast(msg);
+    if (navigator.vibrate) navigator.vibrate([80, 60, 80]);
   }
 
   // ---------- État de vue ----------
@@ -280,10 +326,12 @@
     if (S.screen === 'lobby') return renderLobby();
     if (S.screen === 'game') return renderGame();
   }
-  function renderStatus() {
+  function statusText() {
+    return S.netDown ? 'Connexion internet perdue, reconnexion…' : S.status;
+  }
+  function updateStatus() {
     const el = document.getElementById('netstatus');
-    if (el) { el.textContent = S.status; el.style.display = S.status ? 'block' : 'none'; }
-    else render();
+    if (el) { const t = statusText(); el.textContent = t; el.style.display = t ? 'block' : 'none'; }
   }
 
   function renderProfile() {
@@ -318,33 +366,37 @@
   function renderHome() {
     const hostSaved = LS.get('host');
     const guestSaved = LS.get('guest');
-    const join = new URLSearchParams(location.search).get('join') || '';
+    const now = Date.now();
+    const open = Object.values(tables).filter(t => t && now - t.ts < 40000 && (!hostSaved || t.code !== hostSaved.code) && (!t.started || (t.ids || []).includes(S.profile.id)))
+      .sort((x, y) => (x.started - y.started) || (y.ts - x.ts));
     $app.innerHTML = `
       <div class="screen center">
         <h1 class="logo">Tarot <span>entre potes</span></h1>
         <button class="me" id="editprof">${S.profile.avatar} ${esc(S.profile.name)} <small>modifier</small></button>
-        ${hostSaved ? `<div class="panel resume"><p>Ta table <b>${hostSaved.code}</b> est en cours.</p><button class="btn primary" id="resumeHost">Reprendre ma table</button></div>` : ''}
-        ${guestSaved ? `<div class="panel resume"><p>Tu étais à la table <b>${guestSaved.code}</b>.</p><button class="btn primary" id="resumeGuest">Revenir à la table</button></div>` : ''}
+        <div id="netstatus" class="netstatus" style="display:${statusText() ? 'block' : 'none'}">${esc(statusText())}</div>
+        ${hostSaved ? `<div class="panel resume"><p>Ta table est en cours.</p><button class="btn primary" id="resumeHost">Reprendre ma table</button></div>` : ''}
+        ${guestSaved && !hostSaved ? `<div class="panel resume"><p>Tu étais à une table.</p><button class="btn primary" id="resumeGuest">Revenir à la table</button></div>` : ''}
         <div class="panel">
-          <h2>Rejoindre une table</h2>
-          <div class="row"><input id="jcode" maxlength="4" placeholder="CODE" value="${esc(join)}" autocapitalize="characters" autocomplete="off"><button class="btn primary" id="jbtn">Rejoindre</button></div>
+          <h2>Tables ouvertes</h2>
+          ${open.length ? `<ul class="tlist">${open.map(t => `
+            <li><button class="tbtn" data-join="${esc(t.code)}">
+              <span class="pav">${esc(t.avatar)}</span>
+              <span class="tinfo"><b>Table de ${esc(t.host)}</b><small>${t.players.map(esc).join(', ')} · ${t.started ? 'en cours' : 'en attente'}</small></span>
+              <span class="tgo">${t.started ? 'Revenir' : 'Rejoindre'}</span>
+            </button></li>`).join('')}</ul>`
+            : `<p class="hint">${Net.connected() ? "Aucune table pour l'instant. Crée-en une, ou attends que ton pote crée la sienne : elle apparaîtra ici." : 'Connexion…'}</p>`}
         </div>
-        <div class="panel">
-          <h2>Ouvrir une table</h2>
-          <p class="hint">Ton téléphone héberge la partie : garde l'appli ouverte pendant qu'on joue.</p>
-          <button class="btn" id="cbtn">Créer une table</button>
-        </div>
-        <p class="foot">3, 4 ou 5 joueurs · règles FFT · une table à la fois</p>
+        <button class="btn" id="cbtn">Créer une table</button>
+        <p class="foot">3, 4 ou 5 joueurs · règles FFT · une table à la fois<br>Le téléphone de celui qui crée la table héberge la partie : il doit garder l'appli ouverte.</p>
       </div>`;
     document.getElementById('editprof').onclick = () => { S.screen = 'profile'; render(); };
-    document.getElementById('jbtn').onclick = () => guestJoin(document.getElementById('jcode').value);
-    document.getElementById('jcode').onkeydown = e => { if (e.key === 'Enter') guestJoin(e.target.value); };
     document.getElementById('cbtn').onclick = () => {
       if ((hostSaved || guestSaved) && !confirm('Quitter ta table actuelle pour en créer une nouvelle ?')) return;
       hostCreate();
     };
+    $app.querySelectorAll('[data-join]').forEach(b => b.onclick = () => guestJoin(b.dataset.join));
     if (hostSaved) document.getElementById('resumeHost').onclick = hostResume;
-    if (guestSaved) document.getElementById('resumeGuest').onclick = () => guestJoin(guestSaved.code);
+    if (guestSaved && !hostSaved) document.getElementById('resumeGuest').onclick = () => guestJoin(guestSaved.code);
   }
 
   function renderConnecting() {
@@ -366,11 +418,10 @@
     const n = v.players.length;
     $app.innerHTML = `
       <div class="screen center">
-        <div id="netstatus" class="netstatus" style="display:${S.status ? 'block' : 'none'}">${esc(S.status)}</div>
+        <div id="netstatus" class="netstatus" style="display:${statusText() ? 'block' : 'none'}">${esc(statusText())}</div>
         <div class="panel">
-          <p class="hint">Code de la table</p>
-          <div class="bigcode">${v.code}</div>
-          <button class="btn" id="share">Inviter les potes</button>
+          <p class="hint">Tes potes voient ta table sur l'accueil du site. Tu peux aussi leur envoyer le lien :</p>
+          <button class="btn" id="share">Envoyer le lien</button>
         </div>
         <div class="panel">
           <h2>Joueurs (${n}/5)</h2>
@@ -388,7 +439,7 @@
       </div>`;
     document.getElementById('share').onclick = async () => {
       const url = shareLink();
-      if (navigator.share) { try { await navigator.share({ title: 'Tarot', text: `Viens jouer au tarot ! Table ${v.code}`, url }); return; } catch (e) {} }
+      if (navigator.share) { try { await navigator.share({ title: 'Tarot', text: 'Viens jouer au tarot !', url }); return; } catch (e) {} }
       try { await navigator.clipboard.writeText(url); toast('Lien copié !'); } catch (e) { prompt('Lien à partager :', url); }
     };
     document.getElementById('quit').onclick = () => { if (confirm('Quitter la table ?')) leaveCurrent(); };
@@ -501,12 +552,12 @@
     $app.innerHTML = `
       <div class="game">
         <header>
-          <span class="code">Table ${v.code}</span>
+          <span class="code">Tarot</span>
           <span class="hn">Donne ${v.handNo}</span>
           <button class="hbtn" id="scores">Scores</button>
           <button class="hbtn" id="menu">☰</button>
         </header>
-        <div id="netstatus" class="netstatus" style="display:${S.status ? 'block' : 'none'}">${esc(S.status)}</div>
+        <div id="netstatus" class="netstatus" style="display:${statusText() ? 'block' : 'none'}">${esc(statusText())}</div>
         <div class="opps opps${others.length}">${others.map(i => `
           <div class="opp ${turn === i ? 'turn' : ''} ${v.online && !v.online[i] ? 'off' : ''}">
             <div class="oav">${v.players[i].avatar}</div>
@@ -562,7 +613,7 @@
     }
     if (S.modal === 'menu') {
       return `<div class="modal" id="modalbg"><div class="mbox">
-        <h2>Table ${v.code}</h2>
+        <h2>Menu</h2>
         <button class="btn" id="mshare">Copier le lien d'invitation</button>
         <button class="btn" id="mrules">Rappel des règles</button>
         <button class="btn ghost" id="mquit">${v.isHost ? 'Fermer la table (fin de partie pour tous)' : 'Quitter la table'}</button>
@@ -643,17 +694,20 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     requestWakeLock();
-    // retour sur l'appli : on vérifie la connexion
-    if (S.role === 'guest' && (!S.conn || !S.conn.open)) guestConnect();
-    if (S.role === 'host' && S.peer && S.peer.disconnected && !S.peer.destroyed) try { S.peer.reconnect(); } catch (e) {}
+    // retour sur l'appli : on se ré-annonce tout de suite
+    if (S.role === 'host') { announceTable(); hostBroadcast(); }
+    if (S.role === 'guest') guestHello();
   });
+  setInterval(() => { if (S.screen === 'home') renderHome(); }, 10000);
 
   // ---------- Démarrage ----------
   function boot() {
-    if (typeof Peer === 'undefined') {
+    if (typeof mqtt === 'undefined') {
       $app.innerHTML = '<div class="screen center"><div class="panel">Impossible de charger le module réseau. Vérifie ta connexion et recharge la page.</div></div>';
       return;
     }
+    Net.start();
+    Net.sub(B + 'tables/+');
     if (!S.profile) { S.screen = 'profile'; return render(); }
     const j = new URLSearchParams(location.search).get('join');
     const hostSaved = LS.get('host');

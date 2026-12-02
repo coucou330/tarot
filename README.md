@@ -6,10 +6,10 @@ Tarot à 3, 4 ou 5 joueurs sur téléphone, règles FFT, comptage des points aut
 
 ## Comment ça marche
 1. Chacun ouvre le site et choisit un pseudo + un avatar (gardés sur le téléphone).
-2. Un joueur **crée une table** → un code de 4 lettres s'affiche, il partage le lien.
-3. Les autres **rejoignent** avec le code (ou le lien). L'hôte lance quand tout le monde est là.
+2. Un joueur **crée une table**.
+3. Elle apparaît sur l'accueil de tout le monde : les autres touchent **Rejoindre**. L'hôte lance quand tout le monde est là.
 
-Le téléphone de l'hôte fait tourner la partie ; les autres s'y connectent en pair-à-pair (WebRTC via [PeerJS](https://peerjs.com)). Aucun serveur à payer : le site est 100 % statique sur GitHub Pages.
+Le téléphone de l'hôte fait tourner la partie ; les messages passent par deux relais MQTT publics et gratuits (EMQX et HiveMQ, en parallèle). Aucun serveur à payer : le site est 100 % statique sur GitHub Pages.
 - L'hôte doit garder l'appli ouverte (l'écran reste allumé automatiquement).
 - Si quelqu'un recharge ou perd le réseau, il revient à sa place automatiquement. Si l'hôte recharge, la partie reprend où elle en était.
 
